@@ -1,0 +1,111 @@
+"""backend.py - logic and storage for Number Guessing Game."""
+import os,json,tempfile,random
+from typing import Dict,List,Tuple,Optional
+SAVE_FILE="highscores.json";NAME_FILE="playername.json";PLAYERS_FILE="players.json";TOP_N=10
+def script_dir():
+    try: return os.path.dirname(os.path.abspath(__file__))
+    except Exception: return os.getcwd()
+BASE_DIR=script_dir();SAVE_PATH=os.path.join(BASE_DIR,SAVE_FILE);NAME_PATH=os.path.join(BASE_DIR,NAME_FILE);PLAYERS_PATH=os.path.join(BASE_DIR,PLAYERS_FILE)
+def load_json(path,default=None):
+    if not os.path.exists(path): return default or {}
+    try:
+        with open(path,"r",encoding="utf-8") as f: return json.load(f)
+    except Exception: return default or {}
+def save_json_atomic(path,data):
+    td=os.path.dirname(path) or "."; fd,tmp=tempfile.mkstemp(dir=td,prefix=".tmp_",text=True)
+    try:
+        with os.fdopen(fd,"w",encoding="utf-8") as f: json.dump(data,f,indent=2)
+        os.replace(tmp,path)
+    except Exception:
+        with open(path,"w",encoding="utf-8") as f: json.dump(data,f,indent=2)
+        try: os.unlink(tmp)
+        except Exception: pass
+def parse_score_entry(entry)->Dict[str,Optional[int]]:
+    name=None;sc=0
+    if isinstance(entry,dict):
+        if "score" in entry:
+            try: sc=int(entry.get("score",0))
+            except Exception: sc=0
+        else:
+            for v in entry.values():
+                try: sc=int(v); break
+                except Exception: continue
+        name=entry.get("name") if "name" in entry else None
+    else:
+        try: sc=int(entry)
+        except Exception: sc=0
+    return {"name":name,"score":sc}
+class ScoreManager:
+    def __init__(self,path: str=SAVE_PATH,top_n:int=TOP_N):
+        self.path=path; self.top_n=top_n; self._load()
+    def _load(self):
+        raw=load_json(self.path,{})
+        if not isinstance(raw,dict): raw={}; save_json_atomic(self.path,raw)
+        self.raw=raw
+    def normalize_scores(self)->Dict[str,Dict[str,List[Tuple[str,int]]]]:
+        raw=load_json(self.path,{})
+        if not isinstance(raw,dict): raw={}
+        normalized={}
+        for key,entries in raw.items():
+            parts=key.split("-",1); main=parts[0] if len(parts)>=1 else key
+            if str(main).strip().lower()=="online": continue
+            if len(parts)==2: main,level=parts
+            else: main,level=key,""
+            items=[]
+            if isinstance(entries,dict):
+                for nm,val in entries.items(): items.append((nm,val))
+            elif isinstance(entries,list):
+                for el in entries:
+                    if isinstance(el,(list,tuple)) and len(el)==2 and isinstance(el[0],str): items.append((el[0],el[1]))
+                    elif isinstance(el,dict) and len(el)==1:
+                        k=next(iter(el.keys())); items.append((k,el[k]))
+                    else: items.append((str(el),el))
+            else: items=[("<raw>",entries)]
+            normal=[]
+            for nm,val in items:
+                ent=parse_score_entry(val); final_name=ent["name"] or (nm if isinstance(nm,str) else None)
+                if final_name is None: continue
+                final_name=str(final_name).strip()
+                if final_name.lower()=="player" or final_name=="" or final_name.startswith("<"): continue
+                sc=int(ent["score"]); 
+                if sc<0 or sc>10_000_000: continue
+                normal.append((final_name,sc))
+            normal_sorted=sorted(normal,key=lambda x:(-int(x[1]),x[0]))
+            normalized.setdefault(main,{})[level]=normal_sorted
+        return normalized
+    def record_score(self,key:str,player:str,score:int)->bool:
+        raw=load_json(self.path,{})
+        if key not in raw or not isinstance(raw[key],dict): raw[key]={}
+        raw_key=raw[key]; prev_raw=raw_key.get(player); prev=parse_score_entry(prev_raw) if prev_raw is not None else None
+        should_save=(prev is None) or (int(score)>= (prev["score"] if prev else -1))
+        if should_save:
+            raw_key[player]={"score":int(score)}; normalized=[]
+            for name,rawv in raw_key.items():
+                ent=parse_score_entry(rawv); use_name=ent["name"] or name
+                if not use_name or str(use_name).lower()=="player": use_name=name
+                normalized.append((use_name,ent["score"]))
+            normalized_sorted=sorted(normalized,key=lambda x:(-int(x[1]),x[0]))[:self.top_n]
+            raw[key]={n:{"score":int(s)} for n,s in normalized_sorted}; self.raw=raw; save_json_atomic(self.path,raw); return True
+        else:
+            self.raw=raw; return False
+    def reset_all(self): self.raw={}; save_json_atomic(self.path,{})
+class PlayerProfiles:
+    def __init__(self,path: str=PLAYERS_PATH):
+        self.path=path; self._load()
+    def _load(self): self.profiles=load_json(self.path,{}) or {}
+    def save(self): save_json_atomic(self.path,self.profiles)
+    def get(self,name:str): return self.profiles.get(name,{})
+    def update(self,name:str,data:Dict): self.profiles[name]=data; self.save()
+LIMITS={"Easy":50,"Medium":100,"Hard":200,"Casual":100}
+TRIES={"Easy":20,"Medium":10,"Hard":7,"Casual":None}
+SCORES_PER_REMAINING={"Easy":10,"Medium":15,"Hard":20}
+def new_secret(level:str)->int: return random.randint(1,LIMITS.get(level,100))
+def calculate_score(level:str,attempts_left:int)->int: return int(attempts_left)*SCORES_PER_REMAINING.get(level,10)
+# tiny smoke-check (non-GUI) for sanity
+def _smoke():
+    sm=ScoreManager(path=os.path.join(BASE_DIR,".tst_scores.json"),top_n=3)
+    sm.reset_all(); assert sm.normalize_scores()=={}
+    assert sm.record_score("C-E","x",10); assert not sm.record_score("C-E","x",5)
+if __name__=="__main__": 
+    try: _smoke(); print("backend smoke ok")
+    except Exception as e: print("smoke failed",e)
